@@ -1277,6 +1277,81 @@ try {
     assert.equal(cachedGemini.source, 'cache');
     assert.equal(cachedGemini.plan, 'Ultra');
     assert.deepEqual(cachedGemini.limits.map((l) => [l.label, l.percent]), [['5-hour', 41]]);
+
+    // Regression: agy.exe can take >20s under load. Timeout must be >=30s and
+    // routine /usage.json polls must never block waiting for a background refresh.
+    const geminiTimeoutMatch = /GEMINI_LIVE_TIMEOUT_MS\s*=\s*([0-9_]+)/.exec(serverSource);
+    assert(geminiTimeoutMatch, 'GEMINI_LIVE_TIMEOUT_MS must be defined');
+    assert(Number(geminiTimeoutMatch[1].replace(/_/g, '')) >= 30_000,
+      `GEMINI_LIVE_TIMEOUT_MS must be >= 30000ms for slow agy.exe runs, got ${geminiTimeoutMatch[1]}`);
+
+    const counterFile = path.join(geminiRoot, 'slow-agy-count.txt');
+    const fakeSlowAgy = path.join(geminiRoot, 'fake-slow-agy.mjs');
+    await fs.writeFile(fakeSlowAgy, `
+import fs from 'node:fs';
+const countFile = ${JSON.stringify(counterFile)};
+const n = fs.existsSync(countFile) ? Number(fs.readFileSync(countFile, 'utf8')) + 1 : 1;
+fs.writeFileSync(countFile, String(n));
+const rem = n === 1 ? 0.76 : 0.63;
+const emit = () => console.log(JSON.stringify({
+  status: 'SUCCESS',
+  command: { name: 'usage', data: { groups: [{ name: 'Gemini Models', buckets: [
+    { id: 'gemini-5h', window: '5h', remaining_fraction: rem, reset_time: ${JSON.stringify(fiveHourReset)} },
+  ] }] } },
+}));
+if (n === 1) emit();
+else setTimeout(emit, 1200);
+`);
+    const slowPort = await freePort();
+    const slowChild = spawn(process.execPath, ['server.mjs'], {
+      cwd: new URL('.', import.meta.url),
+      env: {
+        ...process.env,
+        CCMETER_HOME: geminiRoot,
+        CCMETER_CODEX_LIVE: '0',
+        CCMETER_GEMINI_TTL_MS: '250',
+        CCMETER_GEMINI_COMMAND: process.execPath,
+        CCMETER_GEMINI_COMMAND_ARGS: JSON.stringify([fakeSlowAgy]),
+        PORT: String(slowPort),
+      },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    try {
+      let initial = null;
+      const d1 = Date.now() + 6000;
+      while (!initial && Date.now() < d1) {
+        await new Promise((r) => setTimeout(r, 100));
+        try {
+          const j = await (await fetch(`http://127.0.0.1:${slowPort}/usage.json`)).json();
+          const g = j.sections.find((s) => s.id === 'gemini');
+          if (g?.source === 'live' && g.limits[0]?.percent === 24) initial = g;
+        } catch { /* booting */ }
+      }
+      assert(initial, 'slow-refresh fixture never loaded initial live snapshot');
+
+      // Wait past the 250ms TTL so the next poll triggers a slow (1200ms) refresh.
+      await new Promise((r) => setTimeout(r, 350));
+      const t0 = Date.now();
+      const nonBlockingRes = await fetch(`http://127.0.0.1:${slowPort}/usage.json`);
+      const nonBlockingBody = await nonBlockingRes.json();
+      const elapsedMs = Date.now() - t0;
+      const duringRefresh = nonBlockingBody.sections.find((s) => s.id === 'gemini');
+      assert.equal(duringRefresh.limits[0]?.percent, 24, 'stale-while-revalidate must keep serving the cached snapshot');
+      assert(elapsedMs < 450,
+        `routine /usage.json poll blocked ${elapsedMs}ms waiting on slow agy.exe refresh`);
+
+      let refreshed = null;
+      const d2 = Date.now() + 5000;
+      while (!refreshed && Date.now() < d2) {
+        await new Promise((r) => setTimeout(r, 150));
+        const j = await (await fetch(`http://127.0.0.1:${slowPort}/usage.json`)).json();
+        const g = j.sections.find((s) => s.id === 'gemini');
+        if (g?.limits[0]?.percent === 37) refreshed = g;
+      }
+      assert(refreshed, 'background agy.exe refresh never updated the cached Gemini snapshot');
+    } finally {
+      slowChild.kill();
+    }
     console.log('gemini usage section: PASS');
   } finally {
     liveChild.kill();

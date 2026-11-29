@@ -71,10 +71,13 @@ const codexLiveCache = { snapshot: null, at: 0, error: null, errorAt: 0, pending
 
 // Official Antigravity CLI (`agy`) exposes zero-token quota JSON via
 // `agy -p "/usage" --output-format json`. Cache it for 5 minutes just like Codex.
-const GEMINI_LIVE_TTL_MS = 300_000;
+// Under heavy machine load `agy.exe` can take 20+ seconds to cold-start and reply,
+// so give the background child 35 seconds while never blocking routine polls.
+const GEMINI_LIVE_TTL_MS = Math.max(100, Number(process.env.CCMETER_GEMINI_TTL_MS) || 300_000);
 const GEMINI_LIVE_RETRY_MS = 60_000;
-const GEMINI_LIVE_MAX_STALE_MS = 900_000;
-const GEMINI_LIVE_TIMEOUT_MS = 12_000;
+const GEMINI_LIVE_MAX_STALE_MS = 1_800_000;
+const GEMINI_LIVE_TIMEOUT_MS = 35_000;
+const GEMINI_MANUAL_WAIT_MS = 12_000;
 const GEMINI_LIVE_ENABLED = process.env.CCMETER_GEMINI_LIVE !== '0';
 const geminiLiveCache = { snapshot: null, at: 0, error: null, errorAt: 0, pending: null };
 
@@ -618,7 +621,7 @@ async function refreshClaudeUsage(force = false) {
   try {
     const res = await fetch(USAGE_API, {
       headers: { Authorization: 'Bearer ' + token, 'anthropic-beta': 'oauth-2025-04-20' },
-      signal: AbortSignal.timeout(8000),
+      signal: AbortSignal.timeout(15000),
     });
     const text = await res.text();
     let parsed = null;
@@ -1037,7 +1040,7 @@ function geminiLaunch() {
   const command = override || findAgyExecutable();
   if (!command) return null;
 
-  let args = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '10s'];
+  let args = ['-p', '/usage', '--output-format', 'json', '--print-timeout', '30s'];
   if (override && process.env.CCMETER_GEMINI_COMMAND_ARGS) {
     try {
       const parsed = JSON.parse(process.env.CCMETER_GEMINI_COMMAND_ARGS);
@@ -1104,6 +1107,11 @@ function queryLiveGeminiUsage() {
   });
 }
 
+function cachedGeminiLive(now = Date.now()) {
+  if (!geminiLiveCache.snapshot || now - geminiLiveCache.at >= GEMINI_LIVE_MAX_STALE_MS) return null;
+  return geminiLiveCache.snapshot;
+}
+
 async function liveGeminiSnapshot(force = false) {
   if (!geminiLaunch()) return null;
   const now = Date.now();
@@ -1111,9 +1119,7 @@ async function liveGeminiSnapshot(force = false) {
     return geminiLiveCache.snapshot;
   }
   if (!force && geminiLiveCache.errorAt && now - geminiLiveCache.errorAt < GEMINI_LIVE_RETRY_MS) {
-    return geminiLiveCache.snapshot && now - geminiLiveCache.at < GEMINI_LIVE_MAX_STALE_MS
-      ? geminiLiveCache.snapshot
-      : null;
+    return cachedGeminiLive(now);
   }
   if (!geminiLiveCache.pending) {
     geminiLiveCache.pending = queryLiveGeminiUsage()
@@ -1135,9 +1141,7 @@ async function liveGeminiSnapshot(force = false) {
   }
   const latest = await geminiLiveCache.pending;
   if (latest) return latest;
-  return geminiLiveCache.snapshot && Date.now() - geminiLiveCache.at < GEMINI_LIVE_MAX_STALE_MS
-    ? geminiLiveCache.snapshot
-    : null;
+  return cachedGeminiLive(Date.now());
 }
 
 async function geminiSection(forceLive = false) {
@@ -1147,9 +1151,25 @@ async function geminiSection(forceLive = false) {
 
   let live = null;
   if (hasCli) {
-    const canWait = forceLive || geminiLiveCache.snapshot;
-    live = canWait ? await liveGeminiSnapshot(forceLive) : null;
-    if (!canWait) liveGeminiSnapshot(false);
+    if (forceLive) {
+      const refreshPromise = liveGeminiSnapshot(true);
+      let waitTimer = null;
+      const raced = await Promise.race([
+        refreshPromise,
+        new Promise((resolve) => {
+          waitTimer = setTimeout(() => resolve(cachedGeminiLive(Date.now())), GEMINI_MANUAL_WAIT_MS);
+          waitTimer.unref?.();
+        }),
+      ]);
+      clearTimeout(waitTimer);
+      live = raced || cachedGeminiLive(Date.now());
+    } else {
+      // Never block routine /usage.json or USB display polls on agy.exe: serve
+      // the cached snapshot immediately and refresh in the background whenever
+      // the 5-minute TTL expires.
+      live = cachedGeminiLive(Date.now());
+      liveGeminiSnapshot(false);
+    }
   }
 
   const liveStaleMs = live && geminiLiveCache.at ? Math.max(0, Date.now() - geminiLiveCache.at) : Infinity;
